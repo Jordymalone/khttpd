@@ -36,6 +36,7 @@ struct http_request {
     struct socket *socket;
     enum http_method method;
     char request_url[128];
+    size_t request_url_len; /* excludes the terminating NUL */
     int complete;
     struct list_head node;           // for list management
     struct work_struct khttpd_work;  // workitem for workqueue
@@ -316,6 +317,7 @@ static int http_parser_callback_message_begin(http_parser *parser)
      */
     request->method = 0;
     request->request_url[0] = '\0';
+    request->request_url_len = 0;
     request->complete = 0;
     return 0;
 }
@@ -325,7 +327,18 @@ static int http_parser_callback_request_url(http_parser *parser,
                                             size_t len)
 {
     struct http_request *request = parser->data;
-    strncat(request->request_url, p, len);
+    size_t room = sizeof(request->request_url) - 1 - request->request_url_len;
+
+    /*
+     * Called once per piece when the URL spans several recv() calls.
+     * Reject a URL that does not fit; truncating could name another file.
+     */
+    if (len > room)
+        return -1;
+
+    memcpy(request->request_url + request->request_url_len, p, len);
+    request->request_url_len += len;
+    request->request_url[request->request_url_len] = '\0';
     return 0;
 }
 
@@ -390,14 +403,23 @@ static void http_server_worker(struct work_struct *work)
     http_parser_init(&parser, HTTP_REQUEST);
     parser.data = worker;
     while (!READ_ONCE(daemon_list.is_stopped)) {
+        size_t nparsed;
         int ret = http_server_recv(worker->socket, buf, RECV_BUFFER_SIZE - 1);
         if (ret <= 0) {
             if (ret)
                 pr_err("recv error: %d\n", ret);
             break;
         }
-        http_parser_execute(&parser, &setting, buf, ret);
+        nparsed = http_parser_execute(&parser, &setting, buf, ret);
         if (worker->complete && !http_should_keep_alive(&parser))
+            break;
+        /*
+         * Stop after a parse error or a completed upgrade request. Check
+         * errno even when all input was consumed, and wait for the message
+         * to complete: the upgrade flag may be set before the body arrives.
+         */
+        if (HTTP_PARSER_ERRNO(&parser) != HPE_OK || nparsed != (size_t) ret ||
+            (parser.upgrade && worker->complete))
             break;
         memset(buf, 0, RECV_BUFFER_SIZE);
     }
