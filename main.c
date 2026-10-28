@@ -169,6 +169,7 @@ static int __init khttpd_init(void)
     int err = open_listen_socket(port, backlog, &listen_socket);
     if (err < 0) {
         pr_err("can't open listen socket\n");
+        mempool_destroy(http_buf_pool);
         return err;
     }
     param.listen_socket = listen_socket;
@@ -176,12 +177,15 @@ static int __init khttpd_init(void)
     if (!khttpd_wq) {
         pr_err("can't create workqueue\n");
         close_listen_socket(listen_socket);
+        mempool_destroy(http_buf_pool);
         return -ENOMEM;
     }
     http_server = kthread_run(http_server_daemon, &param, KBUILD_MODNAME);
     if (IS_ERR(http_server)) {
         pr_err("can't start http server daemon\n");
         close_listen_socket(listen_socket);
+        destroy_workqueue(khttpd_wq);
+        mempool_destroy(http_buf_pool);
         return PTR_ERR(http_server);
     }
     return 0;
@@ -192,7 +196,9 @@ static void __exit khttpd_exit(void)
     send_sig(SIGTERM, http_server, 1);
     kthread_stop(http_server);
     close_listen_socket(listen_socket);
+    /* Waits for every worker, so no mempool_free() can come after this */
     destroy_workqueue(khttpd_wq);
+    mempool_destroy(http_buf_pool);
     pr_info("module unloaded\n");
 }
 
