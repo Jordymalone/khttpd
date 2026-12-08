@@ -1,0 +1,61 @@
+#!/usr/bin/env bpftrace
+/*
+ * E2/E5: how long an accepted connection waits before a worker touches it.
+ *
+ * Variant-agnostic: it keys on the struct socket * returned by
+ * kernel_accept() and stops the clock at the first kernel_recvmsg() on that
+ * socket, so it measures v0-kthread (fork + first schedule) and CMWQ
+ * (queue -> kworker picks the item) the same way.
+ *
+ * For the CMWQ variants it also records, from the workqueue tracepoints,
+ * the queue -> execute delay and the CPU the item ran on vs. the CPU that
+ * queued it. That is the data the bound vs unbound comparison (E5) needs.
+ *
+ * usage: sudo bpftrace scripts/trace/queue_latency.bt $(pgrep -o -x khttpd)
+ */
+
+kprobe:kernel_accept
+/tid == $1/
+{
+    @newsock_pp[tid] = arg1;
+}
+
+kretprobe:kernel_accept
+/tid == $1 && @newsock_pp[tid]/
+{
+    if (retval == 0) {
+        $sock = *(uint64 *)@newsock_pp[tid];
+        @accepted_at[$sock] = nsecs;
+    }
+    delete(@newsock_pp[tid]);
+}
+
+kprobe:kernel_recvmsg
+/@accepted_at[arg0]/
+{
+    @accept_to_first_recv_us = hist((nsecs - @accepted_at[arg0]) / 1000);
+    delete(@accepted_at[arg0]);
+}
+
+tracepoint:workqueue:workqueue_queue_work
+/args.function == kaddr("http_server_worker")/
+{
+    @queued_at[args.work] = nsecs;
+    @queue_cpu[args.work] = cpu;
+    /* req_cpu == NR_CPUS means WORK_CPU_UNBOUND (queue_work() default) */
+    @req_cpu[args.req_cpu] = count();
+}
+
+tracepoint:workqueue:workqueue_execute_start
+/@queued_at[args.work]/
+{
+    @wq_queue_to_exec_us = hist((nsecs - @queued_at[args.work]) / 1000);
+    @ran_on_queuing_cpu[@queue_cpu[args.work] == cpu ? "same cpu" : "other cpu"] = count();
+    delete(@queued_at[args.work]);
+    delete(@queue_cpu[args.work]);
+}
+
+END
+{
+    clear(@newsock_pp); clear(@accepted_at); clear(@queued_at); clear(@queue_cpu);
+}

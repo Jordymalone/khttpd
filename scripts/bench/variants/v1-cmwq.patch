@@ -1,0 +1,108 @@
+v1-cmwq: origin/CMWQ_test made comparable to v0-kthread.
+
+- Remove the per-request pr_info (same as v0).
+- Reset only per-request fields in message_begin (backport of 92e2a4a);
+  the memset also wiped node and khttpd_work while the item was running.
+- Each worker unlinks itself under a mutex and frees its request
+  (backport of bea4caa). CMWQ_test never freed a request until rmmod, so
+  memory grew by one struct per connection during a run, which v0 does not.
+- Drop allow_signal() in the work function: it changed the signal mask of
+  a shared kworker.
+
+The mutex is a cost v0 does not pay; it biases the comparison against
+CMWQ, so a CMWQ win measured with it is conservative.
+
+diff --git a/http_server.c b/http_server.c
+index ae5ef32..d7c9390 100644
+--- a/http_server.c
++++ b/http_server.c
+@@ -1,6 +1,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/kthread.h>
++#include <linux/mutex.h>
+ #include <linux/sched/signal.h>
+ #include <linux/tcp.h>
+ 
+@@ -33,6 +34,8 @@
+ 
+ extern struct workqueue_struct *khttpd_wq;
+ struct httpd_service daemon_list = {.is_stopped = false};
++/* bench: backport of bea4caa, protects daemon_list.head */
++static DEFINE_MUTEX(daemon_list_lock);
+ 
+ struct http_request {
+     struct socket *socket;
+@@ -85,7 +88,6 @@ static int http_server_response(struct http_request *request, int keep_alive)
+ {
+     char *response;
+ 
+-    pr_info("requested_url = %s\n", request->request_url);
+     if (request->method != HTTP_GET)
+         response = keep_alive ? HTTP_RESPONSE_501_KEEPALIVE : HTTP_RESPONSE_501;
+     else
+@@ -98,9 +100,10 @@ static int http_server_response(struct http_request *request, int keep_alive)
+ static int http_parser_callback_message_begin(http_parser *parser)
+ {
+     struct http_request *request = parser->data;
+-    struct socket *socket = request->socket;
+-    memset(request, 0x00, sizeof(struct http_request));
+-    request->socket = socket;
++    /* bench: reset per-request fields only (backport of 92e2a4a) */
++    request->method = 0;
++    request->request_url[0] = '\0';
++    request->complete = 0;
+     return 0;
+ }
+ 
+@@ -166,9 +169,6 @@ static void http_server_worker(struct work_struct *work)
+         container_of(work, struct http_request, khttpd_work);
+     int err = 0;
+ 
+-    allow_signal(SIGKILL);
+-    allow_signal(SIGTERM);
+-
+     buf = mempool_alloc(http_buf_pool, GFP_KERNEL);
+     if (!buf) {
+         pr_err("can't allocate memory!\n");
+@@ -195,8 +195,13 @@ static void http_server_worker(struct work_struct *work)
+ out_free_buf:
+     mempool_free(buf, http_buf_pool);
+ out:
++    mutex_lock(&daemon_list_lock);
++    list_del(&worker->node);
++    mutex_unlock(&daemon_list_lock);
+     kernel_sock_shutdown(worker->socket, SHUT_RDWR);
+     sock_release(worker->socket);
++    kfree(worker);
++    (void) err;
+     return;
+ }
+ 
+@@ -211,20 +216,20 @@ static struct work_struct *create_work(struct socket *sk)
+     }
+     work->socket = sk;
+     INIT_WORK(&work->khttpd_work, http_server_worker);
++    mutex_lock(&daemon_list_lock);
+     list_add(&work->node, &daemon_list.head);
++    mutex_unlock(&daemon_list_lock);
+     return &work->khttpd_work;
+ }
+ 
+ static void free_work(void)
+ {
+-    struct http_request *tar, *tmp;
++    struct http_request *tar;
+ 
+-    list_for_each_entry_safe (tar, tmp, &daemon_list.head, node) {
++    mutex_lock(&daemon_list_lock);
++    list_for_each_entry (tar, &daemon_list.head, node)
+         kernel_sock_shutdown(tar->socket, SHUT_RDWR);
+-        flush_work(&tar->khttpd_work);
+-        sock_release(tar->socket);
+-        kfree(tar);
+-    }
++    mutex_unlock(&daemon_list_lock);
+ }
+ 
+ int http_server_daemon(void *arg)

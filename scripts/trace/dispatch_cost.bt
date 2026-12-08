@@ -1,0 +1,86 @@
+#!/usr/bin/env bpftrace
+/*
+ * E2: what one accepted connection costs the accept daemon.
+ *
+ * The daemon is a single thread: kernel_accept() -> dispatch -> loop.
+ * Everything it does between two accepts is serial, so the time from the
+ * return of one kernel_accept() to the entry of the next one bounds the
+ * connection rate the server can reach, whatever the worker side does.
+ *
+ *   v0-kthread: dispatch = kthread_run()
+ *               (kthread_create_on_node() + wake_up_process())
+ *   v1/v2 CMWQ: dispatch = kzalloc + list_add under mutex + queue_work_on()
+ *
+ * usage: sudo bpftrace scripts/trace/dispatch_cost.bt $(pgrep -o -x khttpd)
+ *        (the oldest "khttpd" task is the accept daemon in every variant)
+ * Run htstress in another terminal, then press Ctrl-C here.
+ */
+
+BEGIN
+{
+    printf("tracing accept daemon tid %d, Ctrl-C to stop\n", $1);
+}
+
+kretprobe:kernel_accept
+/tid == $1/
+{
+    @accepted[tid] = nsecs;
+    @offcpu_ns[tid] = 0;
+}
+
+kprobe:kernel_accept
+/tid == $1 && @accepted[tid]/
+{
+    $d = nsecs - @accepted[tid];
+    @service_ns = hist($d);
+    @service_ns_stats = stats($d);
+    @service_offcpu_ns = hist(@offcpu_ns[tid]);
+    delete(@accepted[tid]);
+}
+
+/* Breakdown of the dispatch step. */
+kprobe:kthread_create_on_node /tid == $1/ { @t_kc[tid] = nsecs; }
+kretprobe:kthread_create_on_node /tid == $1 && @t_kc[tid]/
+{
+    @kthread_create_ns = hist(nsecs - @t_kc[tid]);
+    delete(@t_kc[tid]);
+}
+
+kprobe:wake_up_process /tid == $1/ { @t_wu[tid] = nsecs; }
+kretprobe:wake_up_process /tid == $1 && @t_wu[tid]/
+{
+    @wake_up_process_ns = hist(nsecs - @t_wu[tid]);
+    delete(@t_wu[tid]);
+}
+
+kprobe:queue_work_on /tid == $1/ { @t_qw[tid] = nsecs; }
+kretprobe:queue_work_on /tid == $1 && @t_qw[tid]/
+{
+    @queue_work_ns = hist(nsecs - @t_qw[tid]);
+    delete(@t_qw[tid]);
+}
+
+/*
+ * Time the daemon spends off CPU between accept and the next accept.
+ * kthread_create_on_node() hands the fork to kthreadd and sleeps in
+ * wait_for_completion_killable() until it is done, so v0 is expected to
+ * show off-CPU time here and the CMWQ variants close to none.
+ */
+tracepoint:sched:sched_switch
+/args.prev_pid == $1 && @accepted[$1]/
+{
+    @switched_out[$1] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+/args.next_pid == $1 && @switched_out[$1]/
+{
+    @offcpu_ns[$1] += nsecs - @switched_out[$1];
+    delete(@switched_out[$1]);
+}
+
+END
+{
+    clear(@accepted); clear(@offcpu_ns); clear(@switched_out);
+    clear(@t_kc); clear(@t_wu); clear(@t_qw);
+}

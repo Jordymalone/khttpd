@@ -1,0 +1,15 @@
+v0-kthread: origin/kthread_test with the per-request pr_info removed.
+Nothing else changes, so it stays the one-kthread-per-connection baseline.
+
+diff --git a/http_server.c b/http_server.c
+index 9475881..29df72e 100644
+--- a/http_server.c
++++ b/http_server.c
+@@ -80,7 +80,6 @@ static int http_server_response(struct http_request *request, int keep_alive)
+ {
+     char *response;
+ 
+-    pr_info("requested_url = %s\n", request->request_url);
+     if (request->method != HTTP_GET)
+         response = keep_alive ? HTTP_RESPONSE_501_KEEPALIVE : HTTP_RESPONSE_501;
+     else

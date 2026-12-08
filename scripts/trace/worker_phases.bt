@@ -1,0 +1,134 @@
+#!/usr/bin/env bpftrace
+/*
+ * E3: where a worker spends its time on one connection (replaces adding
+ * ktime_get_ns() calls to the module; nothing in khttpd has to change).
+ *
+ *   recv       kernel_recvmsg(), including the time asleep waiting for data
+ *   path       kern_path() lookup of doc_root + URL
+ *   open       filp_open()
+ *   read       kernel_read() of file chunks
+ *   dir        iterate_dir() (includes the sends done from its callback)
+ *   send       kernel_sendmsg()
+ *   parse      http_parser_execute() minus everything above that ran inside
+ *              it (the response is sent from the on_message_complete
+ *              callback, so execute() alone would count the whole response)
+ *   conn       first recv on the socket -> kernel_sock_shutdown()
+ *
+ * The probes are filtered to sockets returned by kernel_accept() in the
+ * daemon, so other processes' recvmsg/sendmsg are ignored.
+ * Probe overhead is roughly a microsecond per hit; compare phases with each
+ * other, not with a run made without tracing.
+ *
+ * usage: sudo bpftrace scripts/trace/worker_phases.bt $(pgrep -o -x khttpd)
+ * Needs the module's symbols in /proc/kallsyms (http_parser_execute).
+ */
+
+kprobe:kernel_accept /tid == $1/ { @newsock_pp[tid] = arg1; }
+kretprobe:kernel_accept
+/tid == $1 && @newsock_pp[tid]/
+{
+    if (retval == 0) {
+        @conn[*(uint64 *)@newsock_pp[tid]] = 1;
+    }
+    delete(@newsock_pp[tid]);
+}
+
+kprobe:kernel_recvmsg
+/@conn[arg0]/
+{
+    @serving[tid] = arg0;
+    if (@conn[arg0] == 1) {
+        @conn[arg0] = nsecs; /* first recv: start of the connection */
+    }
+    @t_recv[tid] = nsecs;
+}
+kretprobe:kernel_recvmsg
+/@t_recv[tid]/
+{
+    $d = nsecs - @t_recv[tid];
+    @ns["recv"] = hist($d);
+    @total_ns["recv"] = sum($d);
+    delete(@t_recv[tid]);
+}
+
+kprobe:kernel_sock_shutdown
+/@conn[arg0] > 1/
+{
+    @ns["conn"] = hist(nsecs - (uint64)@conn[arg0]);
+    delete(@conn[arg0]);
+    delete(@serving[tid]);
+}
+
+kprobe:http_parser_execute /@serving[tid]/ { @t_exec[tid] = nsecs; @nested[tid] = (uint64)0; }
+kretprobe:http_parser_execute
+/@t_exec[tid]/
+{
+    $d = nsecs - @t_exec[tid] - @nested[tid];
+    @ns["parse"] = hist($d);
+    @total_ns["parse"] = sum($d);
+    delete(@t_exec[tid]);
+}
+
+kprobe:kernel_sendmsg /@serving[tid]/ { @t_send[tid] = nsecs; }
+kretprobe:kernel_sendmsg
+/@t_send[tid]/
+{
+    $d = nsecs - @t_send[tid];
+    @ns["send"] = hist($d);
+    @total_ns["send"] = sum($d);
+    if (@t_exec[tid] && !@t_dir[tid]) { @nested[tid] += $d; }
+    delete(@t_send[tid]);
+}
+
+kprobe:kern_path /@serving[tid]/ { @t_path[tid] = nsecs; }
+kretprobe:kern_path
+/@t_path[tid]/
+{
+    $d = nsecs - @t_path[tid];
+    @ns["path"] = hist($d);
+    @total_ns["path"] = sum($d);
+    if (@t_exec[tid]) { @nested[tid] += $d; }
+    delete(@t_path[tid]);
+}
+
+kprobe:filp_open /@serving[tid]/ { @t_open[tid] = nsecs; }
+kretprobe:filp_open
+/@t_open[tid]/
+{
+    $d = nsecs - @t_open[tid];
+    @ns["open"] = hist($d);
+    @total_ns["open"] = sum($d);
+    if (@t_exec[tid]) { @nested[tid] += $d; }
+    delete(@t_open[tid]);
+}
+
+kprobe:kernel_read /@serving[tid]/ { @t_read[tid] = nsecs; }
+kretprobe:kernel_read
+/@t_read[tid]/
+{
+    $d = nsecs - @t_read[tid];
+    @ns["read"] = hist($d);
+    @total_ns["read"] = sum($d);
+    if (@t_exec[tid]) { @nested[tid] += $d; }
+    delete(@t_read[tid]);
+}
+
+kprobe:iterate_dir /@serving[tid]/ { @t_dir[tid] = nsecs; }
+kretprobe:iterate_dir
+/@t_dir[tid]/
+{
+    $d = nsecs - @t_dir[tid];
+    @ns["dir"] = hist($d);
+    @total_ns["dir"] = sum($d);
+    if (@t_exec[tid]) { @nested[tid] += $d; }
+    delete(@t_dir[tid]);
+}
+
+END
+{
+    printf("\nshare of traced time by phase (ns):\n");
+    print(@total_ns);
+    clear(@newsock_pp); clear(@conn); clear(@serving); clear(@nested);
+    clear(@t_recv); clear(@t_exec); clear(@t_send); clear(@t_path);
+    clear(@t_open); clear(@t_read); clear(@t_dir);
+}
