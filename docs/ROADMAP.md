@@ -94,7 +94,7 @@ khttpd_wq = alloc_workqueue(MODULE_NAME, flags, 0);
 注意：`module_param(..., 0644)` 本身就已經是 `/sys/module/khttpd/parameters/` 下的 sysfs 介面。值得做的是它做不到的：
 
 - `/sys/kernel/khttpd/stats`（唯讀）：`active_conns`、`total_conns`、`bytes_sent`、各狀態碼次數。用 per-CPU 計數器（`this_cpu_inc()`），讀時加總，避免熱路徑上的共享 cacheline。
-- `/sys/kernel/khttpd/doc_root`（讀寫）：RCU 保護，見 Phase 6。寫入時驗證是目錄（`kern_path()` + `S_ISDIR`）。
+- `/sys/kernel/khttpd/doc_root`（讀寫）：RCU 保護，見 Phase 6。PR #1 已把 `doc_root` 在 init 時解析成 `struct path`（`daemon_list.root`），所以熱更新是「換一個 `struct path` 物件」：新路徑 `kern_path()` + `S_ISDIR` 驗證 → `rcu_assign_pointer()` → `synchronize_rcu()` → `path_put()` 舊的。**注意 `path_put()` 可能睡眠，不能放在 `call_rcu()`/`kfree_rcu()` 的 callback（softirq context）裡**；sysfs store 本身可睡，直接 `synchronize_rcu()` 即可。worker 端若要在 `rcu_read_lock()` 外使用該路徑（`vfs_path_lookup()` 會睡），要在讀端臨界區內 `path_get()` 拿參考再出來。這個「RCU 讀端不能睡 → 拿 refcount 延長生命週期」的模式就是面試會追問的點。
 - `/sys/kernel/khttpd/idle_timeout_ms`（讀寫）：`READ_ONCE/WRITE_ONCE` 即可。
 
 實作：`kobject_create_and_add("khttpd", kernel_kobj)` + `sysfs_create_group()`；exit 時先移除 sysfs 再停 server，避免回呼碰到已釋放的狀態。
@@ -118,4 +118,4 @@ khttpd_wq = alloc_workqueue(MODULE_NAME, flags, 0);
 ## 與正確性修正的協調
 
 - 本分支目前只改 `mime_type.c` 與新增 `docs/`、`scripts/bench/`、`scripts/trace/`，不碰 `http_server.c`、`main.c`。
-- 正確性修正合併後，本分支 rebase，依序做 Phase 3 → 5 → 7（含 6 的 RCU 設定）→ 8。
+- 正確性修正（PR #1）合併後，本分支 rebase，依序做 Phase 3 → 5 → 7（含 6 的 RCU 設定）→ 8。

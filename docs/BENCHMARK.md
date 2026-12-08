@@ -107,7 +107,7 @@ sudo rmmod khttpd
 
 注意 `recv` 包含睡著等資料的時間，不是 CPU 時間；比較 CPU 佔比時要排除它。
 
-## E4：pr_info 污染了多少（解釋為什麼舊的 +64.3% 不能用）
+## E4：pr_info 在檔案服務路徑上的成本
 
 ```
 URL_PATH=/README.md scripts/bench/run_htstress.sh -k build/ko/v2-printk.ko  -r 10 -c 64 -o results/e4.csv
@@ -115,7 +115,9 @@ URL_PATH=/README.md scripts/bench/run_htstress.sh -k build/ko/v2-current.ko -r 1
 python3 scripts/bench/summarize.py results/e4.csv --base v2-printk
 ```
 
-這個數字本身就是很好的面試素材：「我發現 baseline 每請求打 4 行 printk，量出它吃掉 X% 吞吐量，所以撤回了舊數字」。
+這個數字本身就是很好的面試素材：「我發現檔案路徑每請求打 4 行 printk，量出它吃掉 X% 吞吐量」。
+
+關於舊的 +64.3%（b7f8d22，2025-06）：當時還沒有 `mime_type.c`，兩個 arm 裡都有的是 `pr_info("requested_url")`。它不能引用的原因是：兩邊都含 printk、只跑一次、只有 HTTP/1.0 負載、沒有 thread-pool 對照組。E1 修的就是前三點；第四點用「架構切換」措辭 + E2 機制量測補足。
 
 ## E5：bound vs unbound workqueue（roadmap phase 3）
 
