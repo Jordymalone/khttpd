@@ -1,5 +1,6 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/cred.h>  // for current_cred
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/mutex.h>
@@ -28,7 +29,7 @@ static const char HTML_DOC_HEADER[] =
 static const char HTML_DOC_FOOTER[] = "</table></body></html>\r\n";
 
 extern struct workqueue_struct *khttpd_wq;
-struct httpd_service daemon_list = {.is_stopped = false, .root_path = NULL};
+struct httpd_service daemon_list = {.is_stopped = false};
 /* Protects daemon_list.head: the daemon adds, workers remove. */
 static DEFINE_MUTEX(daemon_list_lock);
 
@@ -38,6 +39,8 @@ struct http_request {
     char request_url[128];
     size_t request_url_len; /* excludes the terminating NUL */
     int complete;
+    bool keep_alive; /* keep the connection after this response */
+    bool chunked;    /* client speaks HTTP/1.1, so chunked bodies are allowed */
     struct list_head node;           // for list management
     struct work_struct khttpd_work;  // workitem for workqueue
     struct dir_context dir_context;
@@ -130,12 +133,18 @@ static int http_server_send_chunk(struct socket *sock,
     return 0;
 }
 
-static void send_http_header(struct socket *sock,
+/*
+ * The Connection header always matches what the worker will do: it closes
+ * the connection after this response unless request->keep_alive is set.
+ * A negative content_len means the length is unknown: the body is chunked
+ * for HTTP/1.1 clients, and ends when the connection closes for HTTP/1.0
+ * clients, which must not be sent chunked bodies (RFC 9112, section 6.1).
+ */
+static void send_http_header(struct http_request *request,
                              int status,
                              const char *status_msg,
                              const char *content_type,
-                             loff_t content_len,
-                             const char *conn_msg)
+                             loff_t content_len)
 {
     char header[SEND_BUFFER_SIZE];
     int len;
@@ -144,18 +153,40 @@ static void send_http_header(struct socket *sock,
                    "HTTP/1.1 %d %s\r\n"
                    "Content-Type: %s\r\n"
                    "Connection: %s\r\n",
-                   status, status_msg, content_type, conn_msg);
-    // If content_len is negative, use chunked encoding. Otherwise, use
-    // Content-Length.
-    if (content_len < 0) {
-        len += snprintf(header + len, sizeof(header) - len,
-                        "Transfer-Encoding: chunked\r\n");
-    } else {
+                   status, status_msg, content_type,
+                   request->keep_alive ? "Keep-Alive" : "Close");
+    if (content_len >= 0)
         len += snprintf(header + len, sizeof(header) - len,
                         "Content-Length: %lld\r\n", content_len);
-    }
+    else if (request->chunked)
+        len += snprintf(header + len, sizeof(header) - len,
+                        "Transfer-Encoding: chunked\r\n");
     snprintf(header + len, sizeof(header) - len, "\r\n");
-    http_server_send(sock, header, strlen(header));
+    http_server_send(request->socket, header, strlen(header));
+}
+
+/* Send part of a body whose length was unknown when the header was sent. */
+static int send_body(struct http_request *request, const char *data, size_t len)
+{
+    int ret;
+
+    if (request->chunked)
+        return http_server_send_chunk(request->socket, data, len);
+    if (len == 0) /* the closing connection ends the body */
+        return 0;
+    ret = http_server_send(request->socket, data, len);
+    return ret < 0 ? ret : 0;
+}
+
+static void send_error(struct http_request *request,
+                       int status,
+                       const char *status_msg,
+                       const char *body)
+{
+    size_t len = strlen(body);
+
+    send_http_header(request, status, status_msg, "text/plain", (loff_t) len);
+    http_server_send(request->socket, body, len);
 }
 
 // callback for 'iterate_dir', trace entry.
@@ -184,127 +215,126 @@ static bool tracedir(struct dir_context *dir_context,
                  "<tr><td><a href=\"%s\">%s</a></td></tr>\r\n", name, name);
     }
     // Send each directory entry as a separate chunk; stop once sending fails.
-    return http_server_send_chunk(request->socket, buf, strlen(buf)) == 0;
+    return send_body(request, buf, strlen(buf)) == 0;
 }
 
-static bool handle_directory(struct http_request *request, const char *path)
+static int handle_directory(struct http_request *request,
+                            const struct path *path)
 {
     struct file *fp;
 
     request->dir_context.actor = tracedir;
     if (request->method != HTTP_GET) {
-        send_http_header(request->socket, 501, "Not Implemented", "text/plain",
-                         (loff_t) 19, "Close");
-        http_server_send(request->socket, "501 Not Implemented", 19);
-        return false;
+        send_error(request, 501, "Not Implemented", "501 Not Implemented");
+        return -EOPNOTSUPP;
     }
-    send_http_header(request->socket, 200, "OK", "text/html", -1, "Keep-Alive");
-    http_server_send_chunk(request->socket, HTML_DOC_HEADER,
-                           sizeof(HTML_DOC_HEADER) - 1);
+
+    /* Open the directory that was looked up; never look the name up again. */
+    fp = dentry_open(path, O_RDONLY | O_DIRECTORY, current_cred());
+    if (IS_ERR(fp)) {
+        pr_info("open directory '%s' failed: %ld\n", request->request_url,
+                PTR_ERR(fp));
+        send_error(request, 403, "Forbidden", "Forbidden");
+        return PTR_ERR(fp);
+    }
+
+    send_http_header(request, 200, "OK", "text/html", -1);
+    send_body(request, HTML_DOC_HEADER, sizeof(HTML_DOC_HEADER) - 1);
 
     if (strcmp(request->request_url, "/") != 0) {
-        char buf[SEND_BUFFER_SIZE] = {0};
-        snprintf(buf, sizeof(buf),
-                 "<tr><td><a href=\"..\">..</a></td></tr>\r\n");
-        http_server_send_chunk(request->socket, buf, strlen(buf));
-    }
-
-    fp = filp_open(path, O_RDONLY | O_DIRECTORY, 0);
-    if (IS_ERR(fp)) {
-        pr_info("Open directory '%s' failed", path);
-        // If opening dir fails, we must still send the terminating chunk.
-        http_server_send_chunk(request->socket, NULL, 0);
-        return false;
+        static const char parent[] =
+            "<tr><td><a href=\"..\">..</a></td></tr>\r\n";
+        send_body(request, parent, sizeof(parent) - 1);
     }
 
     iterate_dir(fp, &request->dir_context);
     filp_close(fp, NULL);
-    http_server_send_chunk(request->socket, HTML_DOC_FOOTER,
-                           sizeof(HTML_DOC_FOOTER) - 1);
+    send_body(request, HTML_DOC_FOOTER, sizeof(HTML_DOC_FOOTER) - 1);
 
     // Send the final, zero-length chunk.
-    http_server_send_chunk(request->socket, NULL, 0);
-    return true;
+    send_body(request, NULL, 0);
+    return 0;
 }
 
-static int handle_file(struct http_request *request, const char *path)
+static int handle_file(struct http_request *request, const struct path *path)
 {
     struct file *fp;
-    const char *content_type;
     char *read_buf;
     int ret;
 
-    fp = filp_open(path, O_RDONLY, 0);
+    /* Open the file that was looked up; never look the name up again. */
+    fp = dentry_open(path, O_RDONLY, current_cred());
     if (IS_ERR(fp)) {
-        send_http_header(request->socket, 404, "Not Found", "text/plain",
-                         (loff_t) 14, "Close");
-        http_server_send(request->socket, "404 Not Found.", 14);
-        return -ENOENT;
+        send_error(request, 403, "Forbidden", "Forbidden");
+        return PTR_ERR(fp);
     }
-
-    content_type = get_mime_type_from_path(path);
-
-    // 1. Send the HTTP header for chunked transfer.
-    //    We pass -1 to content_len to trigger "Transfer-Encoding: chunked".
-    send_http_header(request->socket, 200, "OK", content_type, -1,
-                     "Keep-Alive");
 
     read_buf = kmalloc(FILE_READ_BUFFER_SIZE, GFP_KERNEL);
     if (!read_buf) {
         pr_err("khttpd: Failed to allocate file read buffer\n");
-        // Still need to properly terminate the response before closing.
-        http_server_send_chunk(request->socket, NULL, 0);
+        send_error(request, 500, "Internal Server Error",
+                   "500 Internal Server Error");
         filp_close(fp, NULL);
         return -ENOMEM;
     }
 
-    // 2. Loop to read the file and send it chunk by chunk.
+    // 1. Send the header; the body is chunked for HTTP/1.1 clients.
+    send_http_header(request, 200, "OK",
+                     get_mime_type_from_path(request->request_url), -1);
+
+    // 2. Loop to read the file and send it piece by piece.
     while ((ret = kernel_read(fp, read_buf, FILE_READ_BUFFER_SIZE,
                               &fp->f_pos)) > 0) {
-        if (http_server_send_chunk(request->socket, read_buf, ret) < 0) {
+        if (send_body(request, read_buf, ret) < 0) {
             pr_err("khttpd: Send file chunk failed\n");
             break;  // Stop if sending fails
         }
     }
     kfree(read_buf);
     // 3. Send the final, zero-length chunk to signify the end of the response.
-    http_server_send_chunk(request->socket, NULL, 0);
+    send_body(request, NULL, 0);
     filp_close(fp, NULL);
     return 0;
 }
 
-static int http_server_response(struct http_request *request, int keep_alive)
+static int http_server_response(struct http_request *request)
 {
-    char full_path[256];
-    struct path path_info;
+    struct path path;
     struct inode *inode;
-    int ret = 0;
+    int ret;
 
-    snprintf(full_path, sizeof(full_path), "%s%s", daemon_list.root_path,
-             request->request_url);
-
-    ret = kern_path(full_path, LOOKUP_FOLLOW, &path_info);
+    /*
+     * Look the URL up beneath doc_root. LOOKUP_BENEATH makes the walk fail
+     * with -EXDEV instead of leaving doc_root, whether through "..", an
+     * absolute symlink, a relative symlink or a /proc magic link, and with
+     * -EAGAIN when a concurrent rename or mount makes ".." unsafe to trust.
+     * The leading '/' of the URL is skipped because the walk starts at
+     * doc_root, and no path string is built, so nothing can be truncated.
+     */
+    ret = vfs_path_lookup(daemon_list.root.dentry, daemon_list.root.mnt,
+                          request->request_url, LOOKUP_FOLLOW | LOOKUP_BENEATH,
+                          &path);
+    if (ret == -EXDEV) {
+        send_error(request, 403, "Forbidden", "Forbidden");
+        return ret;
+    }
     if (ret < 0) {
-        send_http_header(request->socket, 404, "Not Found", "text/plain",
-                         (loff_t) 14, "Close");
-        http_server_send(request->socket, "404 Not Found.", 14);
-        return -ENOENT;
+        send_error(request, 404, "Not Found", "404 Not Found.");
+        return ret;
     }
 
-    inode = path_info.dentry->d_inode;
+    inode = d_inode(path.dentry);
 
     if (S_ISDIR(inode->i_mode)) {
-        ret = handle_directory(request, full_path);
+        ret = handle_directory(request, &path);
     } else if (S_ISREG(inode->i_mode)) {
-        ret = handle_file(request, full_path);
+        ret = handle_file(request, &path);
     } else {
-        send_http_header(request->socket, 403, "Forbidden", "text/plain",
-                         (loff_t) 9, "Close");
-        http_server_send(request->socket, "Forbidden", 9);
+        send_error(request, 403, "Forbidden", "Forbidden");
         ret = -EPERM;
     }
 
-    path_put(&path_info);
+    path_put(&path);
     return ret;
 }
 
@@ -319,6 +349,8 @@ static int http_parser_callback_message_begin(http_parser *parser)
     request->request_url[0] = '\0';
     request->request_url_len = 0;
     request->complete = 0;
+    request->keep_alive = false;
+    request->chunked = false;
     return 0;
 }
 
@@ -373,9 +405,18 @@ static int http_parser_callback_body(http_parser *parser,
 static int http_parser_callback_message_complete(http_parser *parser)
 {
     struct http_request *request = parser->data;
-    http_server_response(request, http_should_keep_alive(parser));
+
+    /* HTTP/1.0 has no chunked encoding, so an unknown length ends at close. */
+    request->chunked = parser->http_major > 1 ||
+                       (parser->http_major == 1 && parser->http_minor >= 1);
+    request->keep_alive = request->chunked && http_should_keep_alive(parser);
+    http_server_response(request);
     request->complete = 1;
-    return 0;
+    /*
+     * The response said "Connection: Close": stop here, so a request
+     * pipelined behind this one in the same buffer is not answered.
+     */
+    return request->keep_alive ? 0 : -1;
 }
 
 static void http_server_worker(struct work_struct *work)
@@ -411,7 +452,7 @@ static void http_server_worker(struct work_struct *work)
             break;
         }
         nparsed = http_parser_execute(&parser, &setting, buf, ret);
-        if (worker->complete && !http_should_keep_alive(&parser))
+        if (worker->complete && !worker->keep_alive)
             break;
         /*
          * Stop after a parse error or a completed upgrade request. Check

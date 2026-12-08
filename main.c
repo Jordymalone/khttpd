@@ -1,6 +1,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/kthread.h>
+#include <linux/namei.h>
 #include <linux/sched/signal.h>
 #include <linux/tcp.h>
 #include <linux/version.h>
@@ -166,26 +167,43 @@ static void close_listen_socket(struct socket *socket)
 
 static int __init khttpd_init(void)
 {
-    int err = open_listen_socket(port, backlog, &listen_socket);
-    if (err < 0) {
-        pr_err("can't open listen socket\n");
+    int err;
+
+    /* Resolve doc_root once; every request is looked up beneath it. */
+    err = kern_path(doc_root, LOOKUP_FOLLOW | LOOKUP_DIRECTORY,
+                    &daemon_list.root);
+    if (err) {
+        pr_err("invalid doc_root '%s', err=%d\n", doc_root, err);
         return err;
     }
-    daemon_list.root_path = doc_root;
+
+    err = open_listen_socket(port, backlog, &listen_socket);
+    if (err < 0) {
+        pr_err("can't open listen socket\n");
+        goto put_root;
+    }
     param.listen_socket = listen_socket;
     khttpd_wq = alloc_workqueue(MODULE_NAME, 0, 0);
     if (!khttpd_wq) {
         pr_err("can't create workqueue\n");
-        close_listen_socket(listen_socket);
-        return -ENOMEM;
+        err = -ENOMEM;
+        goto close_socket;
     }
     http_server = kthread_run(http_server_daemon, &param, KBUILD_MODNAME);
     if (IS_ERR(http_server)) {
         pr_err("can't start http server daemon\n");
-        close_listen_socket(listen_socket);
-        return PTR_ERR(http_server);
+        err = PTR_ERR(http_server);
+        goto destroy_wq;
     }
     return 0;
+
+destroy_wq:
+    destroy_workqueue(khttpd_wq);
+close_socket:
+    close_listen_socket(listen_socket);
+put_root:
+    path_put(&daemon_list.root);
+    return err;
 }
 
 static void __exit khttpd_exit(void)
@@ -194,6 +212,7 @@ static void __exit khttpd_exit(void)
     kthread_stop(http_server);
     close_listen_socket(listen_socket);
     destroy_workqueue(khttpd_wq);
+    path_put(&daemon_list.root);
     pr_info("module unloaded\n");
 }
 

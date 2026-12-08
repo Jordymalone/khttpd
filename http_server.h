@@ -4,6 +4,7 @@
 #define MODULE_NAME "khttpd"
 
 #include <linux/list.h>
+#include <linux/path.h>
 #include <linux/workqueue.h>
 #include <net/sock.h>
 
@@ -13,7 +14,7 @@ struct http_server_param {
 
 struct httpd_service {
     bool is_stopped;
-    char *root_path;  // Used to record the path passed by the user
+    struct path root; /* doc_root, resolved once at module load */
     struct list_head head;
 };
 
