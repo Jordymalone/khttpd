@@ -27,6 +27,17 @@ static struct task_struct *http_server;
 
 struct workqueue_struct *khttpd_wq;
 
+/*
+ * Linux 6.17 added WQ_PERCPU, and Linux 7.2 warns when a workqueue sets
+ * neither WQ_PERCPU nor WQ_UNBOUND. Say per-cpu explicitly: it is what
+ * flags == 0 has always meant, so older kernels keep the same behavior.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+#define KHTTPD_WQ_FLAGS WQ_PERCPU
+#else
+#define KHTTPD_WQ_FLAGS 0
+#endif
+
 extern struct httpd_service daemon_list;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
@@ -183,7 +194,7 @@ static int __init khttpd_init(void)
         goto put_root;
     }
     param.listen_socket = listen_socket;
-    khttpd_wq = alloc_workqueue(MODULE_NAME, 0, 0);
+    khttpd_wq = alloc_workqueue(MODULE_NAME, KHTTPD_WQ_FLAGS, 0);
     if (!khttpd_wq) {
         pr_err("can't create workqueue\n");
         err = -ENOMEM;
