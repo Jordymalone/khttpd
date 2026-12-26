@@ -183,6 +183,7 @@ static int __init khttpd_init(void)
     if (IS_ERR(http_server)) {
         pr_err("can't start http server daemon\n");
         close_listen_socket(listen_socket);
+        destroy_workqueue(khttpd_wq);
         return PTR_ERR(http_server);
     }
     return 0;
