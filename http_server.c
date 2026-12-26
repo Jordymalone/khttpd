@@ -13,7 +13,6 @@
 #include "http_server.h"
 #include "mime_type.h"
 
-#define RECV_BUFFER_SIZE 4096
 #define SEND_BUFFER_SIZE 256
 #define FILE_READ_BUFFER_SIZE \
     4096  // Define a buffer size for reading file chunks
@@ -394,7 +393,7 @@ static void http_server_worker(struct work_struct *work)
     struct http_request *worker =
         container_of(work, struct http_request, khttpd_work);
 
-    buf = kzalloc(RECV_BUFFER_SIZE, GFP_KERNEL);
+    buf = mempool_alloc(http_buf_pool, GFP_KERNEL);
     if (!buf) {
         pr_err("can't allocate memory!\n");
         goto out;
@@ -423,7 +422,7 @@ static void http_server_worker(struct work_struct *work)
             break;
         memset(buf, 0, RECV_BUFFER_SIZE);
     }
-    kfree(buf);
+    mempool_free(buf, http_buf_pool);
 out:
     /* Leave daemon_list first, so free_work() can no longer reach us. */
     mutex_lock(&daemon_list_lock);

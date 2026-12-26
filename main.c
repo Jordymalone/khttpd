@@ -11,6 +11,9 @@
 #define DEFAULT_PORT 8081
 #define DEFAULT_BACKLOG 100
 #define DEFAULT_DOC_ROOT "/home/jordan/linux2025/khttpd/"
+#define POOL_MIN_NR 4
+
+mempool_t *http_buf_pool;
 
 static ushort port = DEFAULT_PORT;
 module_param(port, ushort, S_IRUGO);
@@ -173,10 +176,18 @@ static int __init khttpd_init(void)
     }
     daemon_list.root_path = doc_root;
     param.listen_socket = listen_socket;
+    http_buf_pool =
+        mempool_create(POOL_MIN_NR, http_buf_alloc, http_buf_free, NULL);
+    if (!http_buf_pool) {
+        pr_err("failed to create mempool\n");
+        close_listen_socket(listen_socket);
+        return -ENOMEM;
+    }
     khttpd_wq = alloc_workqueue(MODULE_NAME, 0, 0);
     if (!khttpd_wq) {
         pr_err("can't create workqueue\n");
         close_listen_socket(listen_socket);
+        mempool_destroy(http_buf_pool);
         return -ENOMEM;
     }
     http_server = kthread_run(http_server_daemon, &param, KBUILD_MODNAME);
@@ -184,6 +195,7 @@ static int __init khttpd_init(void)
         pr_err("can't start http server daemon\n");
         close_listen_socket(listen_socket);
         destroy_workqueue(khttpd_wq);
+        mempool_destroy(http_buf_pool);
         return PTR_ERR(http_server);
     }
     return 0;
@@ -194,7 +206,9 @@ static void __exit khttpd_exit(void)
     send_sig(SIGTERM, http_server, 1);
     kthread_stop(http_server);
     close_listen_socket(listen_socket);
+    /* Waits for every worker, so no mempool_free() can come after this */
     destroy_workqueue(khttpd_wq);
+    mempool_destroy(http_buf_pool);
     pr_info("module unloaded\n");
 }
 
