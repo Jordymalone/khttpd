@@ -90,14 +90,14 @@ const char *get_mime_type_from_path(const char *path)
     const char *ret_type = "text/plain";
     int index = 0;
 
-    pr_info("khttpd: MIME lookup for path: %s\n", path);
+    pr_debug("khttpd: MIME lookup for path: %s\n", path);
 
     if (!dot || dot == path) {
-        pr_info("khttpd: No extension found, defaulting to %s\n", ret_type);
+        pr_debug("khttpd: No extension found, defaulting to %s\n", ret_type);
         return ret_type;
     }
 
-    pr_info("khttpd: Found extension: %s\n", dot);
+    pr_debug("khttpd: Found extension: %s\n", dot);
 
     while (mime_types[index].type) {
         if (strcmp(mime_types[index].type, dot) == 0) {
@@ -107,7 +107,7 @@ const char *get_mime_type_from_path(const char *path)
         index++;
     }
 
-    pr_info("khttpd: Returning Content-Type: %s\n", ret_type);
+    pr_debug("khttpd: Returning Content-Type: %s\n", ret_type);
 
     return ret_type;
 }
