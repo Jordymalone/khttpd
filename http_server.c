@@ -3,7 +3,7 @@
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/mutex.h>
-#include <linux/namei.h>  // for kern_path
+#include <linux/namei.h>  // for vfs_path_lookup
 #include <linux/path.h>   // for struct path
 #include <linux/sched/signal.h>
 #include <linux/stat.h>  // for S_ISDIR, S_ISREG
@@ -27,7 +27,7 @@ static const char HTML_DOC_HEADER[] =
 static const char HTML_DOC_FOOTER[] = "</table></body></html>\r\n";
 
 extern struct workqueue_struct *khttpd_wq;
-struct httpd_service daemon_list = {.is_stopped = false, .root_path = NULL};
+struct httpd_service daemon_list = {.is_stopped = false};
 /* Protects daemon_list.head: the daemon adds, workers remove. */
 static DEFINE_MUTEX(daemon_list_lock);
 
@@ -186,7 +186,8 @@ static bool tracedir(struct dir_context *dir_context,
     return http_server_send_chunk(request->socket, buf, strlen(buf)) == 0;
 }
 
-static bool handle_directory(struct http_request *request, const char *path)
+static bool handle_directory(struct http_request *request,
+                             const struct path *path)
 {
     struct file *fp;
 
@@ -208,9 +209,9 @@ static bool handle_directory(struct http_request *request, const char *path)
         http_server_send_chunk(request->socket, buf, strlen(buf));
     }
 
-    fp = filp_open(path, O_RDONLY | O_DIRECTORY, 0);
+    fp = dentry_open(path, O_RDONLY | O_DIRECTORY, current_cred());
     if (IS_ERR(fp)) {
-        pr_info("Open directory '%s' failed", path);
+        pr_info("Open directory '%s' failed", request->request_url);
         // If opening dir fails, we must still send the terminating chunk.
         http_server_send_chunk(request->socket, NULL, 0);
         return false;
@@ -226,14 +227,14 @@ static bool handle_directory(struct http_request *request, const char *path)
     return true;
 }
 
-static int handle_file(struct http_request *request, const char *path)
+static int handle_file(struct http_request *request, const struct path *path)
 {
     struct file *fp;
     const char *content_type;
     char *read_buf;
     int ret;
 
-    fp = filp_open(path, O_RDONLY, 0);
+    fp = dentry_open(path, O_RDONLY, current_cred());
     if (IS_ERR(fp)) {
         send_http_header(request->socket, 404, "Not Found", "text/plain",
                          (loff_t) 14, "Close");
@@ -241,7 +242,7 @@ static int handle_file(struct http_request *request, const char *path)
         return -ENOENT;
     }
 
-    content_type = get_mime_type_from_path(path);
+    content_type = get_mime_type_from_path(request->request_url);
 
     // 1. Send the HTTP header for chunked transfer.
     //    We pass -1 to content_len to trigger "Transfer-Encoding: chunked".
@@ -274,15 +275,14 @@ static int handle_file(struct http_request *request, const char *path)
 
 static int http_server_response(struct http_request *request, int keep_alive)
 {
-    char full_path[256];
     struct path path_info;
     struct inode *inode;
     int ret = 0;
 
-    snprintf(full_path, sizeof(full_path), "%s%s", daemon_list.root_path,
-             request->request_url);
-
-    ret = kern_path(full_path, LOOKUP_FOLLOW, &path_info);
+    /* Walk from the doc root object; ".." above it fails with -EXDEV */
+    ret = vfs_path_lookup(daemon_list.root.dentry, daemon_list.root.mnt,
+                          request->request_url, LOOKUP_FOLLOW | LOOKUP_BENEATH,
+                          &path_info);
     if (ret < 0) {
         send_http_header(request->socket, 404, "Not Found", "text/plain",
                          (loff_t) 14, "Close");
@@ -293,9 +293,9 @@ static int http_server_response(struct http_request *request, int keep_alive)
     inode = path_info.dentry->d_inode;
 
     if (S_ISDIR(inode->i_mode)) {
-        ret = handle_directory(request, full_path);
+        ret = handle_directory(request, &path_info);
     } else if (S_ISREG(inode->i_mode)) {
-        ret = handle_file(request, full_path);
+        ret = handle_file(request, &path_info);
     } else {
         send_http_header(request->socket, 403, "Forbidden", "text/plain",
                          (loff_t) 9, "Close");

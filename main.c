@@ -1,6 +1,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/kthread.h>
+#include <linux/namei.h>
 #include <linux/sched/signal.h>
 #include <linux/tcp.h>
 #include <linux/version.h>
@@ -174,13 +175,20 @@ static int __init khttpd_init(void)
         pr_err("can't open listen socket\n");
         return err;
     }
-    daemon_list.root_path = doc_root;
+    err = kern_path(doc_root, LOOKUP_FOLLOW | LOOKUP_DIRECTORY,
+                    &daemon_list.root);
+    if (err) {
+        pr_err("can't open doc_root '%s', err=%d\n", doc_root, err);
+        close_listen_socket(listen_socket);
+        return err;
+    }
     param.listen_socket = listen_socket;
     http_buf_pool =
         mempool_create(POOL_MIN_NR, http_buf_alloc, http_buf_free, NULL);
     if (!http_buf_pool) {
         pr_err("failed to create mempool\n");
         close_listen_socket(listen_socket);
+        path_put(&daemon_list.root);
         return -ENOMEM;
     }
     khttpd_wq = alloc_workqueue(MODULE_NAME, 0, 0);
@@ -188,6 +196,7 @@ static int __init khttpd_init(void)
         pr_err("can't create workqueue\n");
         close_listen_socket(listen_socket);
         mempool_destroy(http_buf_pool);
+        path_put(&daemon_list.root);
         return -ENOMEM;
     }
     http_server = kthread_run(http_server_daemon, &param, KBUILD_MODNAME);
@@ -196,6 +205,7 @@ static int __init khttpd_init(void)
         close_listen_socket(listen_socket);
         destroy_workqueue(khttpd_wq);
         mempool_destroy(http_buf_pool);
+        path_put(&daemon_list.root);
         return PTR_ERR(http_server);
     }
     return 0;
@@ -209,6 +219,8 @@ static void __exit khttpd_exit(void)
     /* Waits for every worker, so no mempool_free() can come after this */
     destroy_workqueue(khttpd_wq);
     mempool_destroy(http_buf_pool);
+    /* After destroy_workqueue(): no worker can be in a lookup any more */
+    path_put(&daemon_list.root);
     pr_info("module unloaded\n");
 }
 
