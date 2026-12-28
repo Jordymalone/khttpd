@@ -3,6 +3,7 @@
 #include <linux/kthread.h>
 #include <linux/namei.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/tcp.h>
 #include <linux/version.h>
 #include <net/sock.h>
@@ -199,7 +200,7 @@ static int __init khttpd_init(void)
         path_put(&daemon_list.root);
         return -ENOMEM;
     }
-    http_server = kthread_run(http_server_daemon, &param, KBUILD_MODNAME);
+    http_server = kthread_create(http_server_daemon, &param, KBUILD_MODNAME);
     if (IS_ERR(http_server)) {
         pr_err("can't start http server daemon\n");
         close_listen_socket(listen_socket);
@@ -208,6 +209,12 @@ static int __init khttpd_init(void)
         path_put(&daemon_list.root);
         return PTR_ERR(http_server);
     }
+    /*
+     * A signal can make the daemon exit before khttpd_exit() runs. Take a
+     * reference before the first wakeup so its task_struct stays valid.
+     */
+    get_task_struct(http_server);
+    wake_up_process(http_server);
     return 0;
 }
 
@@ -215,6 +222,7 @@ static void __exit khttpd_exit(void)
 {
     send_sig(SIGTERM, http_server, 1);
     kthread_stop(http_server);
+    put_task_struct(http_server);
     close_listen_socket(listen_socket);
     /* Waits for every worker, so no mempool_free() can come after this */
     destroy_workqueue(khttpd_wq);
