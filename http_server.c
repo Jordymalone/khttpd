@@ -134,7 +134,7 @@ static void send_http_header(struct socket *sock,
                              const char *status_msg,
                              const char *content_type,
                              loff_t content_len,
-                             const char *conn_msg)
+                             bool keep_alive)
 {
     char header[SEND_BUFFER_SIZE];
     int len;
@@ -143,7 +143,8 @@ static void send_http_header(struct socket *sock,
                    "HTTP/1.1 %d %s\r\n"
                    "Content-Type: %s\r\n"
                    "Connection: %s\r\n",
-                   status, status_msg, content_type, conn_msg);
+                   status, status_msg, content_type,
+                   keep_alive ? "Keep-Alive" : "Close");
     // If content_len is negative, use chunked encoding. Otherwise, use
     // Content-Length.
     if (content_len < 0) {
@@ -187,18 +188,19 @@ static bool tracedir(struct dir_context *dir_context,
 }
 
 static bool handle_directory(struct http_request *request,
-                             const struct path *path)
+                             const struct path *path,
+                             bool keep_alive)
 {
     struct file *fp;
 
     request->dir_context.actor = tracedir;
     if (request->method != HTTP_GET) {
         send_http_header(request->socket, 501, "Not Implemented", "text/plain",
-                         (loff_t) 19, "Close");
+                         (loff_t) 19, keep_alive);
         http_server_send(request->socket, "501 Not Implemented", 19);
         return false;
     }
-    send_http_header(request->socket, 200, "OK", "text/html", -1, "Keep-Alive");
+    send_http_header(request->socket, 200, "OK", "text/html", -1, keep_alive);
     http_server_send_chunk(request->socket, HTML_DOC_HEADER,
                            sizeof(HTML_DOC_HEADER) - 1);
 
@@ -227,7 +229,9 @@ static bool handle_directory(struct http_request *request,
     return true;
 }
 
-static int handle_file(struct http_request *request, const struct path *path)
+static int handle_file(struct http_request *request,
+                       const struct path *path,
+                       bool keep_alive)
 {
     struct file *fp;
     const char *content_type;
@@ -237,7 +241,7 @@ static int handle_file(struct http_request *request, const struct path *path)
     fp = dentry_open(path, O_RDONLY, current_cred());
     if (IS_ERR(fp)) {
         send_http_header(request->socket, 404, "Not Found", "text/plain",
-                         (loff_t) 14, "Close");
+                         (loff_t) 14, keep_alive);
         http_server_send(request->socket, "404 Not Found.", 14);
         return -ENOENT;
     }
@@ -246,8 +250,7 @@ static int handle_file(struct http_request *request, const struct path *path)
 
     // 1. Send the HTTP header for chunked transfer.
     //    We pass -1 to content_len to trigger "Transfer-Encoding: chunked".
-    send_http_header(request->socket, 200, "OK", content_type, -1,
-                     "Keep-Alive");
+    send_http_header(request->socket, 200, "OK", content_type, -1, keep_alive);
 
     read_buf = kmalloc(FILE_READ_BUFFER_SIZE, GFP_KERNEL);
     if (!read_buf) {
@@ -273,7 +276,7 @@ static int handle_file(struct http_request *request, const struct path *path)
     return 0;
 }
 
-static int http_server_response(struct http_request *request, int keep_alive)
+static int http_server_response(struct http_request *request, bool keep_alive)
 {
     struct path path_info;
     struct inode *inode;
@@ -285,7 +288,7 @@ static int http_server_response(struct http_request *request, int keep_alive)
                           &path_info);
     if (ret < 0) {
         send_http_header(request->socket, 404, "Not Found", "text/plain",
-                         (loff_t) 14, "Close");
+                         (loff_t) 14, keep_alive);
         http_server_send(request->socket, "404 Not Found.", 14);
         return -ENOENT;
     }
@@ -293,12 +296,12 @@ static int http_server_response(struct http_request *request, int keep_alive)
     inode = path_info.dentry->d_inode;
 
     if (S_ISDIR(inode->i_mode)) {
-        ret = handle_directory(request, &path_info);
+        ret = handle_directory(request, &path_info, keep_alive);
     } else if (S_ISREG(inode->i_mode)) {
-        ret = handle_file(request, &path_info);
+        ret = handle_file(request, &path_info, keep_alive);
     } else {
         send_http_header(request->socket, 403, "Forbidden", "text/plain",
-                         (loff_t) 9, "Close");
+                         (loff_t) 9, keep_alive);
         http_server_send(request->socket, "Forbidden", 9);
         ret = -EPERM;
     }
@@ -372,7 +375,9 @@ static int http_parser_callback_body(http_parser *parser,
 static int http_parser_callback_message_complete(http_parser *parser)
 {
     struct http_request *request = parser->data;
-    http_server_response(request, http_should_keep_alive(parser));
+    /* The worker also closes the connection after an upgrade request. */
+    http_server_response(request,
+                         http_should_keep_alive(parser) && !parser->upgrade);
     request->complete = 1;
     return 0;
 }
